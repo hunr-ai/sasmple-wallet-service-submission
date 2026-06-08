@@ -3,7 +3,7 @@ const helmet = require('helmet');
 const cors = require('cors');
 const authRoutes = require('./routes/auth');
 const walletRoutes = require('./routes/wallet');
-const transactionRoutes = require('./routes/transactions');
+const transferRoutes = require('./routes/transfers');
 
 const app = express();
 
@@ -17,7 +17,7 @@ app.get('/health', (req, res) => {
 
 app.use('/auth', authRoutes);
 app.use('/wallet', walletRoutes);
-app.use('/transactions', transactionRoutes);
+app.use('/transfers', transferRoutes);
 
 app.use((req, res) => {
   res.status(404).json({ error: 'Not found' });

@@ -11,7 +11,7 @@ async function createWalletForUser(db, userId) {
     user_id: userId,
     address,
     balance: config.initialWalletBalance,
-    currency: config.currency
+    asset_symbol: config.assetSymbol
   });
 
   return db('wallets').where({ id: walletId }).first();

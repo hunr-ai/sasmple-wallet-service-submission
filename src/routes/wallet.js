@@ -2,27 +2,28 @@ const express = require('express');
 const db = require('../db/knex');
 const requireAuth = require('../middleware/auth');
 const { getOrCreateWalletForUser } = require('../services/wallets');
-const { minorToApiValue } = require('../utils/money');
+const config = require('../config');
+const { parseMoneyToMinor, minorToApiValue } = require('../utils/money');
+const { requireString } = require('../utils/validation');
 
 const router = express.Router();
 
 function walletResponse(wallet) {
   return {
-    address: wallet.address,
+    id: wallet.id,
+    userId: wallet.user_id,
+    assetSymbol: wallet.asset_symbol,
     balance: minorToApiValue(wallet.balance),
-    currency: wallet.currency
+    address: wallet.address
   };
 }
 
-function transactionResponse(transaction) {
+function depositResponse(deposit) {
   return {
-    id: transaction.id,
-    amount: minorToApiValue(transaction.amount),
-    currency: transaction.currency,
-    status: transaction.status,
-    createdAt: new Date(transaction.created_at).toISOString(),
-    senderAddress: transaction.senderAddress,
-    receiverAddress: transaction.receiverAddress
+    id: deposit.id,
+    txHash: deposit.tx_hash,
+    amount: minorToApiValue(deposit.amount),
+    assetSymbol: deposit.asset_symbol
   };
 }
 
@@ -35,28 +36,62 @@ router.get('/', requireAuth, async (req, res, next) => {
   }
 });
 
-router.get('/transactions', requireAuth, async (req, res, next) => {
-  try {
-    const wallet = await getOrCreateWalletForUser(db, req.user.id);
-    const transactions = await db('transactions')
-      .join({ sender: 'wallets' }, 'transactions.sender_wallet_id', 'sender.id')
-      .join({ receiver: 'wallets' }, 'transactions.receiver_wallet_id', 'receiver.id')
-      .where('transactions.sender_wallet_id', wallet.id)
-      .orWhere('transactions.receiver_wallet_id', wallet.id)
-      .select(
-        'transactions.id',
-        'transactions.amount',
-        'transactions.currency',
-        'transactions.status',
-        'transactions.created_at',
-        'sender.address as senderAddress',
-        'receiver.address as receiverAddress'
-      )
-      .orderBy('transactions.created_at', 'desc')
-      .orderBy('transactions.id', 'desc');
+router.post('/deposits', requireAuth, async (req, res, next) => {
+  const { txHash, assetSymbol, amount } = req.body || {};
 
-    return res.status(200).json(transactions.map(transactionResponse));
+  if (!requireString(txHash) || !requireString(assetSymbol) || amount === undefined || amount === null || amount === '') {
+    return res.status(400).json({ error: 'txHash, assetSymbol, and amount are required' });
+  }
+
+  if (String(assetSymbol).trim().toUpperCase() !== config.assetSymbol) {
+    return res.status(400).json({ error: 'Unsupported asset' });
+  }
+
+  let amountMinor;
+  try {
+    amountMinor = parseMoneyToMinor(amount);
   } catch (error) {
+    return res.status(422).json({ error: 'Amount must be positive' });
+  }
+
+  try {
+    const result = await db.transaction(async (trx) => {
+      const wallet = await getOrCreateWalletForUser(trx, req.user.id);
+      const normalizedTxHash = String(txHash).trim();
+      const existingDeposit = await trx('deposits').where({ tx_hash: normalizedTxHash }).first('id');
+
+      if (existingDeposit) {
+        return { statusCode: 409, body: { error: 'Deposit txHash already exists' } };
+      }
+
+      const [depositId] = await trx('deposits').insert({
+        wallet_id: wallet.id,
+        tx_hash: normalizedTxHash,
+        amount: amountMinor,
+        asset_symbol: config.assetSymbol
+      });
+
+      const updatedBalance = wallet.balance + amountMinor;
+      await trx('wallets').where({ id: wallet.id }).update({ balance: updatedBalance });
+
+      const deposit = await trx('deposits').where({ id: depositId }).first();
+      const updatedWallet = await trx('wallets').where({ id: wallet.id }).first();
+
+      return {
+        statusCode: 201,
+        body: {
+          deposit: depositResponse(deposit),
+          wallet: walletResponse(updatedWallet)
+        }
+      };
+    });
+
+    return res.status(result.statusCode).json(result.body);
+  } catch (error) {
+    if (error && error.code === 'SQLITE_CONSTRAINT') {
+      return res.status(409).json({ error: 'Deposit txHash already exists' });
+    }
+
     return next(error);
   }
 });

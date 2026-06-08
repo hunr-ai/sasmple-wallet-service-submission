@@ -1,6 +1,6 @@
 # Internal Crypto Wallet Backend
 
-A JavaScript REST API for a simplified internal wallet ledger. It supports user registration, login, authenticated wallet lookup, in-platform transfers, and transaction history. It does not integrate with any blockchain, exchange, or custody provider.
+A JavaScript REST API for a simplified internal USDC wallet ledger. It supports user registration, login, authenticated wallet lookup, mock deposit recording, internal user-to-user transfers, and scoped transfer history. It does not integrate with a blockchain, exchange, or custody provider.
 
 ## Architecture
 
@@ -11,7 +11,7 @@ A JavaScript REST API for a simplified internal wallet ledger. It supports user 
 - Password storage: bcrypt hashes
 - Tests: Jest and Supertest
 
-The service uses one platform currency and stores all money values as integer minor units in the database. API responses convert those values back to decimal numbers. New wallets are funded automatically from `INITIAL_WALLET_BALANCE` so fresh local/test users can exercise transfers immediately.
+The service supports one asset, `USDC`. Money values are stored as integer minor units in the database and returned as decimal API values.
 
 ## Environment Variables
 
@@ -24,8 +24,8 @@ Copy `.env.example` to `.env` for local development if you want to override defa
 | `DATABASE_URL` | `./data/wallet.sqlite3` | SQLite database file |
 | `JWT_SECRET` | `development-only-secret` | JWT signing secret; replace outside local development |
 | `JWT_EXPIRES_IN` | `1h` | JWT lifetime |
-| `PLATFORM_CURRENCY` | `USD` | Single currency used by all wallets and transactions |
-| `INITIAL_WALLET_BALANCE` | `1000.00` | Demo/test funding for each newly created wallet |
+| `PLATFORM_CURRENCY` | `USDC` | Single supported wallet asset |
+| `INITIAL_WALLET_BALANCE` | `0.00` | Optional local/demo starting balance for newly created wallets |
 | `BCRYPT_ROUNDS` | `10` | bcrypt cost factor |
 
 ## Setup
@@ -33,7 +33,6 @@ Copy `.env.example` to `.env` for local development if you want to override defa
 ```bash
 npm install
 npm run migrate
-npm run seed
 npm start
 ```
 
@@ -49,6 +48,12 @@ Run tests:
 npm test
 ```
 
+Seed demo users:
+
+```bash
+npm run seed
+```
+
 Rollback the latest migration batch:
 
 ```bash
@@ -62,9 +67,7 @@ npm run rollback
 - `alice@example.com`
 - `bob@example.com`
 
-Both use password `Password123!` and receive a wallet funded with `INITIAL_WALLET_BALANCE`.
-
-Registration also creates exactly one wallet for the new user and applies the same initial local/test funding.
+Both use password `Password123!`. If `INITIAL_WALLET_BALANCE` is greater than zero, seed records a mock deposit for each demo wallet.
 
 ## API Examples
 
@@ -79,7 +82,7 @@ Register:
 ```bash
 curl -s -X POST "$BASE_URL/auth/register" \
   -H 'Content-Type: application/json' \
-  -d '{"email":"carol@example.com","password":"Password123!","name":"Carol"}'
+  -d '{"email":"carol@example.com","password":"Password123!"}'
 ```
 
 Login:
@@ -98,19 +101,37 @@ curl -s "$BASE_URL/wallet" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-Transfer funds:
+Record a deposit:
 
 ```bash
-curl -s -X POST "$BASE_URL/transactions/transfer" \
+curl -s -X POST "$BASE_URL/wallet/deposits" \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"toAddress":"wallet_recipient_address","amount":25.50}'
+  -d '{"txHash":"mock-chain-tx-1","assetSymbol":"USDC","amount":"100.00"}'
 ```
 
-List transaction history:
+Transfer by recipient email:
 
 ```bash
-curl -s "$BASE_URL/wallet/transactions" \
+curl -s -X POST "$BASE_URL/transfers" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"recipientEmail":"bob@example.com","amount":"25.50"}'
+```
+
+Transfer by recipient wallet id:
+
+```bash
+curl -s -X POST "$BASE_URL/transfers" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"recipientWalletId":2,"amount":"25.50"}'
+```
+
+List transfer history:
+
+```bash
+curl -s "$BASE_URL/transfers" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
@@ -118,57 +139,76 @@ curl -s "$BASE_URL/wallet/transactions" \
 
 ### `POST /auth/register`
 
-Request fields: `email`, `password`, optional `name`.
+Request JSON fields: `email`, `password`.
 
 - `201` with `user.id` and `user.email`
-- `400` for malformed input
+- `400` for malformed registration input
 - `409` for duplicate email
 
 ### `POST /auth/login`
 
-Request fields: `email`, `password`.
+Request JSON fields: `email`, `password`.
 
-- `200` with `token` and `user.email`
+- `200` with `token`
 - `401` for invalid credentials
 
 ### `GET /wallet`
 
 Requires `Authorization: Bearer <token>`.
 
-- `200` with `address`, `balance`, and `currency`
+- `200` with `id`, `userId`, `assetSymbol`, and `balance`
 - `401` for missing or invalid token
 
-### `POST /transactions/transfer`
+### `POST /wallet/deposits`
 
 Requires `Authorization: Bearer <token>`.
 
-Request fields: `toAddress`, `amount`.
+Request JSON fields: `txHash`, `assetSymbol`, `amount`.
 
-- `201` with `transaction.id`, `transaction.amount`, `transaction.currency`, `transaction.status`, `transaction.senderAddress`, and `transaction.receiverAddress`
-- `400` for missing fields, non-positive amount, invalid amount, self-transfer, or currency mismatch
-- `404` for unknown recipient wallet
-- `409` for insufficient funds
+- `201` with `deposit.id`, `deposit.txHash`, `deposit.amount`, and `wallet.balance`
+- `400` for missing fields, malformed input, or unsupported asset
+- `409` for duplicate `txHash`
+- `422` for invalid or non-positive amount
 
-### `GET /wallet/transactions`
+A `txHash` can credit a wallet only once.
+
+### `POST /transfers`
 
 Requires `Authorization: Bearer <token>`.
 
-Returns a top-level array. Each item includes `id`, `amount`, `currency`, `status`, `createdAt`, `senderAddress`, and `receiverAddress`.
+Request JSON fields: `amount` and either `recipientEmail` or `recipientWalletId`.
+
+- `201` with `transfer.id`, `status`, `amount`, `senderWalletId`, and `recipientWalletId`
+- `400` for malformed input or self-transfer
+- `401` for missing or invalid token
+- `422` for invalid amount, unknown recipient, or insufficient funds
+
+A successful transfer debits the sender wallet, credits the recipient wallet, and persists the transfer in one database transaction.
+
+### `GET /transfers`
+
+Requires `Authorization: Bearer <token>`.
+
+- `200` with `{ "transfers": [...] }`
+- `401` for missing or invalid token
+
+Returned transfers are scoped to the authenticated user. Senders see transfers they initiated, recipients see transfers they received, and unrelated users do not see unrelated ledger records.
 
 ## Data Model
 
 - `users`: `id`, `email`, `password_hash`, `name`, `created_at`
-- `wallets`: `id`, `user_id`, `address`, `balance`, `currency`, `created_at`
-- `transactions`: `id`, `sender_wallet_id`, `receiver_wallet_id`, `amount`, `currency`, `status`, `created_at`
+- `wallets`: `id`, `user_id`, `address`, `balance`, `asset_symbol`, `created_at`
+- `deposits`: `id`, `wallet_id`, `tx_hash`, `amount`, `asset_symbol`, `created_at`
+- `transfers`: `id`, `sender_wallet_id`, `recipient_wallet_id`, `amount`, `asset_symbol`, `status`, `created_at`
 
-Constraints enforce unique user emails, one wallet per user, unique wallet addresses, foreign keys, and positive transaction amounts.
+Constraints enforce unique user emails, one wallet per user, unique wallet addresses, unique deposit transaction hashes, foreign keys, positive ledger amounts, and non-negative wallet balances.
 
-## Assumptions and Limitations
+## Design Decisions and Assumptions
 
-- `USD` is the default single platform currency, but it can be replaced with another single ticker such as `USDC` via `PLATFORM_CURRENCY`.
+- `USDC` is the only supported asset.
+- Wallets are created automatically during registration; `GET /wallet` also repairs a missing wallet for an authenticated user.
 - Amounts are accepted as numbers or strings with up to two decimal places.
-- Balances and transaction amounts are stored as integer minor units.
-- Successful transfers are persisted with status `completed`; failed transfer attempts are rejected and not persisted.
-- SQLite is used for deterministic local setup. A production deployment should use a server database such as PostgreSQL with row-level locking for higher transfer concurrency.
-- JWT refresh tokens, account verification, rate limiting, and frontend UI are intentionally out of scope for this take-home service.
-# sasmple-wallet-service-submission
+- Balances and ledger amounts are stored as integer minor units to avoid floating-point drift.
+- Failed deposits and transfers do not mutate balances.
+- SQLite transactions are sufficient for local review. A production deployment should use a server database with row-level locking or conditional balance updates for stronger concurrent transfer protection.
+- JWT refresh tokens, account verification, pagination, rate limiting, and UI are intentionally out of scope for this challenge.

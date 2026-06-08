@@ -1,7 +1,7 @@
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'test-secret';
-process.env.INITIAL_WALLET_BALANCE = '1000.00';
-process.env.PLATFORM_CURRENCY = 'USD';
+process.env.INITIAL_WALLET_BALANCE = '0.00';
+process.env.PLATFORM_CURRENCY = 'USDC';
 process.env.BCRYPT_ROUNDS = '4';
 
 const request = require('supertest');
@@ -28,6 +28,13 @@ async function getWallet(token) {
   return request(app)
     .get('/wallet')
     .set('Authorization', `Bearer ${token}`);
+}
+
+async function deposit(token, txHash, amount, assetSymbol = 'USDC') {
+  return request(app)
+    .post('/wallet/deposits')
+    .set('Authorization', `Bearer ${token}`)
+    .send({ txHash, assetSymbol, amount });
 }
 
 beforeEach(async () => {
@@ -97,8 +104,8 @@ describe('auth lifecycle', () => {
   });
 });
 
-describe('wallet access', () => {
-  test('requires authorization and returns a stable wallet', async () => {
+describe('wallet access and deposits', () => {
+  test('requires authorization and returns a stable USDC wallet', async () => {
     const unauthorized = await request(app).get('/wallet');
     expect(unauthorized.status).toBe(401);
     expect(unauthorized.body.error).toBeDefined();
@@ -108,105 +115,186 @@ describe('wallet access', () => {
     const second = await getWallet(token);
 
     expect(first.status).toBe(200);
-    expect(first.body).toMatchObject({ balance: 1000, currency: 'USD' });
-    expect(first.body.address).toBeDefined();
-    expect(second.body.address).toBe(first.body.address);
+    expect(first.body).toMatchObject({ balance: 0, assetSymbol: 'USDC' });
+    expect(first.body.id).toBeDefined();
+    expect(first.body.userId).toBeDefined();
+    expect(second.body.id).toBe(first.body.id);
+  });
+
+  test('records a deposit and rejects duplicate txHash without double-crediting', async () => {
+    const { token } = await registerAndLogin('deposit@example.com');
+
+    const created = await deposit(token, 'tx-abc-1', '25.50');
+    expect(created.status).toBe(201);
+    expect(created.body.deposit).toMatchObject({ txHash: 'tx-abc-1', amount: 25.5, assetSymbol: 'USDC' });
+    expect(created.body.deposit.id).toBeDefined();
+    expect(created.body.wallet.balance).toBe(25.5);
+
+    const walletAfterDeposit = await getWallet(token);
+    expect(walletAfterDeposit.body.balance).toBe(25.5);
+
+    const duplicate = await deposit(token, 'tx-abc-1', '25.50');
+    expect(duplicate.status).toBe(409);
+    expect(duplicate.body.error).toBeDefined();
+
+    const walletAfterDuplicate = await getWallet(token);
+    expect(walletAfterDuplicate.body.balance).toBe(25.5);
+
+    const deposits = await db('deposits').where({ tx_hash: 'tx-abc-1' });
+    expect(deposits).toHaveLength(1);
+  });
+
+  test('rejects unsupported assets, invalid amounts, and unauthorized deposits', async () => {
+    const { token } = await registerAndLogin('bad-deposit@example.com');
+
+    const unauthorized = await request(app)
+      .post('/wallet/deposits')
+      .send({ txHash: 'tx-no-auth', assetSymbol: 'USDC', amount: 1 });
+    expect(unauthorized.status).toBe(401);
+    expect(unauthorized.body.error).toBeDefined();
+
+    const unsupportedAsset = await deposit(token, 'tx-eth', 1, 'ETH');
+    expect(unsupportedAsset.status).toBe(400);
+    expect(unsupportedAsset.body.error).toBeDefined();
+
+    const invalidAmount = await deposit(token, 'tx-zero', 0);
+    expect(invalidAmount.status).toBe(422);
+    expect(invalidAmount.body.error).toBeDefined();
+
+    const malformed = await request(app)
+      .post('/wallet/deposits')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ txHash: 'tx-missing-asset', amount: 1 });
+    expect(malformed.status).toBe(400);
+    expect(malformed.body.error).toBeDefined();
+
+    const wallet = await getWallet(token);
+    expect(wallet.body.balance).toBe(0);
   });
 });
 
-describe('transfers and transaction history', () => {
-  test('transfers funds atomically and shows history to both wallets', async () => {
+describe('transfers and transfer history', () => {
+  test('transfers by recipientEmail and shows scoped history to sender and recipient', async () => {
     const sender = await registerAndLogin('sender@example.com');
-    const receiver = await registerAndLogin('receiver@example.com');
-    const senderWallet = await getWallet(sender.token);
-    const receiverWallet = await getWallet(receiver.token);
+    const recipient = await registerAndLogin('recipient@example.com');
+    const unrelated = await registerAndLogin('unrelated@example.com');
+
+    await deposit(sender.token, 'tx-fund-sender', '100.00');
 
     const transfer = await request(app)
-      .post('/transactions/transfer')
+      .post('/transfers')
       .set('Authorization', `Bearer ${sender.token}`)
-      .send({ toAddress: receiverWallet.body.address, amount: 25.5 });
+      .send({ recipientEmail: 'recipient@example.com', amount: '25.50' });
 
     expect(transfer.status).toBe(201);
-    expect(transfer.body.transaction).toMatchObject({
-      amount: 25.5,
-      currency: 'USD',
+    expect(transfer.body.transfer).toMatchObject({
       status: 'completed',
-      senderAddress: senderWallet.body.address,
-      receiverAddress: receiverWallet.body.address
+      amount: 25.5
     });
-    expect(transfer.body.transaction.id).toBeDefined();
+    expect(transfer.body.transfer.id).toBeDefined();
+    expect(transfer.body.senderWalletId).toBe(transfer.body.transfer.senderWalletId);
+    expect(transfer.body.recipientWalletId).toBe(transfer.body.transfer.recipientWalletId);
 
-    const updatedSenderWallet = await getWallet(sender.token);
-    const updatedReceiverWallet = await getWallet(receiver.token);
-    expect(updatedSenderWallet.body.balance).toBe(974.5);
-    expect(updatedReceiverWallet.body.balance).toBe(1025.5);
+    const senderWallet = await getWallet(sender.token);
+    const recipientWallet = await getWallet(recipient.token);
+    expect(senderWallet.body.balance).toBe(74.5);
+    expect(recipientWallet.body.balance).toBe(25.5);
 
     const senderHistory = await request(app)
-      .get('/wallet/transactions')
+      .get('/transfers')
       .set('Authorization', `Bearer ${sender.token}`);
-    const receiverHistory = await request(app)
-      .get('/wallet/transactions')
-      .set('Authorization', `Bearer ${receiver.token}`);
+    const recipientHistory = await request(app)
+      .get('/transfers')
+      .set('Authorization', `Bearer ${recipient.token}`);
+    const unrelatedHistory = await request(app)
+      .get('/transfers')
+      .set('Authorization', `Bearer ${unrelated.token}`);
 
     expect(senderHistory.status).toBe(200);
-    expect(Array.isArray(senderHistory.body)).toBe(true);
-    expect(senderHistory.body[0]).toMatchObject({
-      id: transfer.body.transaction.id,
+    expect(senderHistory.body.transfers[0]).toMatchObject({
+      id: transfer.body.transfer.id,
       amount: 25.5,
-      currency: 'USD',
-      status: 'completed',
-      senderAddress: senderWallet.body.address,
-      receiverAddress: receiverWallet.body.address
+      status: 'completed'
     });
-    expect(senderHistory.body[0].createdAt).toBeDefined();
-    expect(receiverHistory.body[0].id).toBe(transfer.body.transaction.id);
+    expect(recipientHistory.body.transfers[0].id).toBe(transfer.body.transfer.id);
+    expect(unrelatedHistory.body.transfers).toEqual([]);
   });
 
-  test('rejects invalid transfer inputs without changing balances', async () => {
+  test('transfers by recipientWalletId', async () => {
+    const sender = await registerAndLogin('wallet-id-sender@example.com');
+    const recipient = await registerAndLogin('wallet-id-recipient@example.com');
+    const recipientWallet = await getWallet(recipient.token);
+
+    await deposit(sender.token, 'tx-wallet-id-sender', '10.00');
+
+    const transfer = await request(app)
+      .post('/transfers')
+      .set('Authorization', `Bearer ${sender.token}`)
+      .send({ recipientWalletId: recipientWallet.body.id, amount: '3.25' });
+
+    expect(transfer.status).toBe(201);
+    expect(transfer.body.transfer).toMatchObject({
+      amount: 3.25,
+      recipientWalletId: recipientWallet.body.id,
+      status: 'completed'
+    });
+
+    const updatedRecipientWallet = await getWallet(recipient.token);
+    expect(updatedRecipientWallet.body.balance).toBe(3.25);
+  });
+
+  test('rejects invalid transfers without changing balances', async () => {
     const sender = await registerAndLogin('bad-transfer-sender@example.com');
-    const receiver = await registerAndLogin('bad-transfer-receiver@example.com');
+    const recipient = await registerAndLogin('bad-transfer-recipient@example.com');
     const senderWallet = await getWallet(sender.token);
-    const receiverWallet = await getWallet(receiver.token);
+    const recipientWallet = await getWallet(recipient.token);
+
+    await deposit(sender.token, 'tx-bad-transfer-funding', '5.00');
 
     const invalidAmount = await request(app)
-      .post('/transactions/transfer')
+      .post('/transfers')
       .set('Authorization', `Bearer ${sender.token}`)
-      .send({ toAddress: receiverWallet.body.address, amount: 0 });
-    expect(invalidAmount.status).toBe(400);
-    expect(invalidAmount.body.error).toBeDefined();
+      .send({ recipientWalletId: recipientWallet.body.id, amount: 0 });
+    expect(invalidAmount.status).toBe(422);
 
     const selfTransfer = await request(app)
-      .post('/transactions/transfer')
+      .post('/transfers')
       .set('Authorization', `Bearer ${sender.token}`)
-      .send({ toAddress: senderWallet.body.address, amount: 1 });
+      .send({ recipientWalletId: senderWallet.body.id, amount: 1 });
     expect(selfTransfer.status).toBe(400);
 
-    const unknownRecipient = await request(app)
-      .post('/transactions/transfer')
+    const missingRecipient = await request(app)
+      .post('/transfers')
       .set('Authorization', `Bearer ${sender.token}`)
-      .send({ toAddress: 'wallet_missing', amount: 1 });
-    expect(unknownRecipient.status).toBe(404);
+      .send({ amount: 1 });
+    expect(missingRecipient.status).toBe(400);
+
+    const unknownRecipient = await request(app)
+      .post('/transfers')
+      .set('Authorization', `Bearer ${sender.token}`)
+      .send({ recipientWalletId: 99999, amount: 1 });
+    expect(unknownRecipient.status).toBe(422);
 
     const insufficientFunds = await request(app)
-      .post('/transactions/transfer')
+      .post('/transfers')
       .set('Authorization', `Bearer ${sender.token}`)
-      .send({ toAddress: receiverWallet.body.address, amount: 1000.01 });
-    expect(insufficientFunds.status).toBe(409);
+      .send({ recipientWalletId: recipientWallet.body.id, amount: '5.01' });
+    expect(insufficientFunds.status).toBe(422);
 
     const unchangedSenderWallet = await getWallet(sender.token);
-    const unchangedReceiverWallet = await getWallet(receiver.token);
-    const transactions = await db('transactions');
+    const unchangedRecipientWallet = await getWallet(recipient.token);
+    const transfers = await db('transfers');
 
-    expect(unchangedSenderWallet.body.balance).toBe(1000);
-    expect(unchangedReceiverWallet.body.balance).toBe(1000);
-    expect(transactions).toHaveLength(0);
+    expect(unchangedSenderWallet.body.balance).toBe(5);
+    expect(unchangedRecipientWallet.body.balance).toBe(0);
+    expect(transfers).toHaveLength(0);
   });
 
   test('requires authorization for transfers and history', async () => {
     const transfer = await request(app)
-      .post('/transactions/transfer')
-      .send({ toAddress: 'wallet_any', amount: 1 });
-    const history = await request(app).get('/wallet/transactions');
+      .post('/transfers')
+      .send({ recipientEmail: 'any@example.com', amount: 1 });
+    const history = await request(app).get('/transfers');
 
     expect(transfer.status).toBe(401);
     expect(transfer.body.error).toBeDefined();

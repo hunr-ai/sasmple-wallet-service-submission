@@ -27,7 +27,15 @@ async function seed() {
         name: demoUser.name
       });
 
-      await createWalletForUser(trx, userId);
+      const wallet = await createWalletForUser(trx, userId);
+      if (config.initialWalletBalance > 0) {
+        await trx('deposits').insert({
+          wallet_id: wallet.id,
+          tx_hash: `seed-${demoUser.email}`,
+          amount: config.initialWalletBalance,
+          asset_symbol: config.assetSymbol
+        });
+      }
     });
   }
 }
