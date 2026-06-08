@@ -8,12 +8,13 @@ const { normalizeEmail, requireString } = require('../utils/validation');
 
 const router = express.Router();
 
-function serializeTransfer(transfer) {
+function serializeTransfer(transfer, currentWalletId) {
   return {
     id: transfer.id,
     status: transfer.status,
     amount: minorToApiValue(transfer.amount),
     assetSymbol: transfer.asset_symbol,
+    direction: currentWalletId ? (transfer.sender_wallet_id === currentWalletId ? 'sent' : 'received') : undefined,
     senderWalletId: transfer.sender_wallet_id,
     recipientWalletId: transfer.recipient_wallet_id,
     createdAt: transfer.created_at ? new Date(transfer.created_at).toISOString() : undefined
@@ -49,7 +50,7 @@ router.get('/', requireAuth, async (req, res, next) => {
       .orderBy('created_at', 'desc')
       .orderBy('id', 'desc');
 
-    return res.status(200).json({ transfers: transfers.map(serializeTransfer) });
+    return res.status(200).json({ transfers: transfers.map((transfer) => serializeTransfer(transfer, wallet.id)) });
   } catch (error) {
     return next(error);
   }
@@ -113,7 +114,7 @@ router.post('/', requireAuth, async (req, res, next) => {
       return {
         statusCode: 201,
         body: {
-          transfer: serializeTransfer(transfer),
+          transfer: serializeTransfer(transfer, senderWallet.id),
           status: transfer.status,
           amount: minorToApiValue(transfer.amount),
           senderWalletId: transfer.sender_wallet_id,

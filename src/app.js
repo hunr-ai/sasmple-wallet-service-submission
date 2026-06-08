@@ -1,6 +1,7 @@
 const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
+const config = require('./config');
 const authRoutes = require('./routes/auth');
 const walletRoutes = require('./routes/wallet');
 const transferRoutes = require('./routes/transfers');
@@ -8,7 +9,9 @@ const transferRoutes = require('./routes/transfers');
 const app = express();
 
 app.use(helmet());
-app.use(cors());
+app.use(cors({
+  origin: config.corsOrigins.length > 0 ? config.corsOrigins : false
+}));
 app.use(express.json());
 
 app.get('/health', (req, res) => {

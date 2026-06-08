@@ -214,9 +214,11 @@ describe('transfers and transfer history', () => {
     expect(senderHistory.body.transfers[0]).toMatchObject({
       id: transfer.body.transfer.id,
       amount: 25.5,
-      status: 'completed'
+      status: 'completed',
+      direction: 'sent'
     });
     expect(recipientHistory.body.transfers[0].id).toBe(transfer.body.transfer.id);
+    expect(recipientHistory.body.transfers[0].direction).toBe('received');
     expect(unrelatedHistory.body.transfers).toEqual([]);
   });
 
@@ -300,5 +302,16 @@ describe('transfers and transfer history', () => {
     expect(transfer.body.error).toBeDefined();
     expect(history.status).toBe(401);
     expect(history.body.error).toBeDefined();
+  });
+});
+
+describe('runtime hardening', () => {
+  test('does not emit permissive CORS headers by default', async () => {
+    const response = await request(app)
+      .get('/health')
+      .set('Origin', 'https://example.com');
+
+    expect(response.status).toBe(200);
+    expect(response.headers['access-control-allow-origin']).toBeUndefined();
   });
 });
